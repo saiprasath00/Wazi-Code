@@ -140,12 +140,14 @@ pub(crate) fn confirm_usage(probe: &Path, route: Route, on_step: &mut dyn FnMut(
     verdict(works, quota, ip, non_ip)
 }
 
-fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+fn read_pipe<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>> {
     pipe.map(|mut pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
+            pipe.read_to_end(&mut buf)?;
+            Ok(buf)
         })
     })
 }
@@ -271,7 +273,8 @@ fn is_ip_blocked(lower: &str) -> bool {
         || (lower.contains("ip") && (lower.contains("blocked") || lower.contains("banned") || lower.contains("abuse")))
 }
 
-fn classify(status_ok: bool, text: &str) -> Usage {
+fn classify_output(status_ok: bool, stdout: &str, stderr: &str) -> Usage {
+    let text = format!("{stdout}\n{stderr}");
     let lower = text.to_lowercase();
     // Order matters: `FreeTierError` may arrive with a generic 403 that also mentions an IP, and
     // it is an eligibility refusal that rotation cannot fix. Quota exhaustion is checked first
@@ -285,7 +288,7 @@ fn classify(status_ok: bool, text: &str) -> Usage {
     if is_ip_blocked(&lower) {
         return Usage::IpBlocked;
     }
-    if status_ok && text.contains("WC_OK") {
+    if status_ok && stdout.trim() == "WC_OK" {
         Usage::Works
     } else {
         Usage::Unverified
@@ -294,20 +297,31 @@ fn classify(status_ok: bool, text: &str) -> Usage {
 
 /// A per-call throwaway profile directory, so concurrent probes (for example the Egress router's
 /// automatic rotation and a Reset usage worker) never share configuration or session state.
-fn probe_root() -> PathBuf {
+fn probe_root() -> std::io::Result<PathBuf> {
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("wazi-usage-probe-{}-{seq}", std::process::id()))
+    // A previous process may have used this PID. Only clean up a directory we created.
+    let temp = std::env::temp_dir();
+    for _ in 0..32 {
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = temp.join(format!("wazi-usage-probe-{}-{seq}", std::process::id()));
+        match std::fs::create_dir(&root) {
+            Ok(()) => return Ok(root),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 /// Runs `opencode-cli run --standalone` on a throwaway profile so no saved sign-in, config or
 /// session database can influence the answer. `WC_OK` with exit code 0 means free usage works;
 /// a free-limit error means this egress address is still rate-limited.
 fn test_usage(probe: &Path, route: Route) -> Usage {
-    let root = probe_root();
-    let _ = std::fs::remove_dir_all(&root);
+    let Ok(root) = probe_root() else {
+        return Usage::Unverified;
+    };
     for directory in ["data", "config", "state", "cache"] {
-        if std::fs::create_dir_all(root.join(directory)).is_err() {
+        if std::fs::create_dir(root.join(directory)).is_err() {
             let _ = std::fs::remove_dir_all(&root);
             return Usage::Unverified;
         }
@@ -349,7 +363,11 @@ fn test_usage(probe: &Path, route: Route) -> Usage {
                 break;
             }
             Ok(None) => {}
-            Err(_) => break,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -358,26 +376,27 @@ fn test_usage(probe: &Path, route: Route) -> Usage {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let mut text = String::new();
-    if let Some(reader) = out_reader
-        && let Ok(bytes) = reader.join()
-    {
-        text.push_str(&String::from_utf8_lossy(&bytes));
-    }
-    text.push('\n');
-    if let Some(reader) = err_reader
-        && let Ok(bytes) = reader.join()
-    {
-        text.push_str(&String::from_utf8_lossy(&bytes));
-    }
-    let verdict = classify(status.is_some_and(|done| done.success()), &text);
+    let stdout = out_reader.and_then(|reader| reader.join().ok());
+    let stderr = err_reader.and_then(|reader| reader.join().ok());
+    let verdict = match (status, stdout, stderr) {
+        (Some(done), Some(Ok(out)), Some(Ok(err))) => classify_output(
+            done.success(),
+            &String::from_utf8_lossy(&out),
+            &String::from_utf8_lossy(&err),
+        ),
+        _ => Usage::Unverified,
+    };
     let _ = std::fs::remove_dir_all(&root);
     verdict
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Usage, classify, verdict};
+    use super::{Usage, classify_output, verdict};
+
+    fn classify(status_ok: bool, text: &str) -> Usage {
+        classify_output(status_ok, text, "")
+    }
 
     #[test]
     fn classifies_probe_output() {
